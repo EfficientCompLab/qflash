@@ -13,6 +13,8 @@ pip install git+https://github.com/EfficientCompLab/qflash.git
 
 Tested with PyTorch 2.7.1 (CUDA 12.8) on NVIDIA RTX 5090.
 
+The final normalization now divides by an integer reciprocal, so the kernel binary holds no floating-point instructions. The code as submitted to IJCAI is at the `ijcai26` tag.
+
 ## Usage
 
 Kernel-level workloads (latency, SQNR on A1–A7):

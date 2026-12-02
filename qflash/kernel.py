@@ -4,6 +4,7 @@ from torch import Tensor
 
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 KEYS = ['N_CTX', 'HEAD_DIM']
@@ -82,6 +83,18 @@ def scale_release(x, alpha, sm_rscale, M, SHIFT: tl.constexpr = 16, USE_SHIFT: t
         return scale_release_idiv(x, alpha, sm_rscale)
 
 
+@triton.jit
+def recip_q31(d):
+    # Newton-Raphson reciprocal, about 2^31 / d, for d >= 1
+    s = tl.maximum(tl.minimum(libdevice.clz(d) - 1, 29), 0)
+    dn = d << s
+    y = (3 << 29) - (dn >> 1)
+    y = y + libdevice.mulhi(y, ((1 << 28) - libdevice.mulhi(dn, y)) << 4)
+    y = y + libdevice.mulhi(y, ((1 << 28) - libdevice.mulhi(dn, y)) << 4)
+    y = y + libdevice.mulhi(y, ((1 << 28) - libdevice.mulhi(dn, y)) << 4)
+    return tl.where(d <= 1, 0x7FFFFFFF, y >> (29 - s))
+
+
 @triton.autotune(configs=get_autotune_config(), key=KEYS, use_cuda_graph=USE_CUDA_GRAPH)
 @triton.jit
 def qflash_kernel(
@@ -106,9 +119,8 @@ def qflash_kernel(
     EVEN_CTX: tl.constexpr = (N_CTX % BLOCK_M == 0) and (N_CTX % BLOCK_N == 0)
 
     start_m = tl.program_id(0)
-    off_hz = tl.program_id(1)
-    off_z = off_hz // H
-    off_h = off_hz % H
+    off_z = tl.program_id(1)
+    off_h = tl.program_id(2)
     qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
 
     Q_block_ptr = tl.make_block_ptr(
@@ -136,7 +148,7 @@ def qflash_kernel(
     offs_n = tl.arange(0, BLOCK_N)
     NEG_INF = -(1 << 20)
     m_i = tl.zeros([BLOCK_M], dtype=tl.int32) + NEG_INF
-    l_i = tl.zeros([BLOCK_M], dtype=tl.int32) + 1
+    l_i = tl.zeros([BLOCK_M], dtype=tl.int32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.int32)
 
     if EVEN_CTX:
@@ -173,7 +185,7 @@ def qflash_kernel(
         V_block_ptr = tl.advance(V_block_ptr, (BLOCK_N, 0))
         K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_N))
 
-    acc = (acc / l_i[:, None]).to(tl.int32)
+    acc = libdevice.mulhi(acc << 1, recip_q31(l_i)[:, None])
     if EVEN_CTX:
         tl.store(O_block_ptr, acc.to(Out.type.element_ty))
     else:
@@ -203,9 +215,8 @@ def qflash_masked_kernel(
 ):
     tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
-    off_hz = tl.program_id(1)
-    off_z = off_hz // H
-    off_h = off_hz % H
+    off_z = tl.program_id(1)
+    off_h = tl.program_id(2)
     qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
     am_offset = off_z.to(tl.int64) * stride_amz + off_h.to(tl.int64) * stride_amh
 
@@ -239,7 +250,7 @@ def qflash_masked_kernel(
     offs_n = tl.arange(0, BLOCK_N)
     NEG_INF = -(1 << 20)
     m_i = tl.zeros([BLOCK_M], dtype=tl.int32) + NEG_INF
-    l_i = tl.zeros([BLOCK_M], dtype=tl.int32) + 1
+    l_i = tl.zeros([BLOCK_M], dtype=tl.int32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.int32)
 
     q = tl.load(Q_block_ptr, boundary_check=(0,), padding_option="zero")
@@ -268,7 +279,7 @@ def qflash_masked_kernel(
         K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_N))
         AM_block_ptr = tl.advance(AM_block_ptr, (0, BLOCK_N))
 
-    acc = (acc / l_i[:, None]).to(tl.int32)
+    acc = libdevice.mulhi(acc << 1, recip_q31(l_i)[:, None])
     tl.store(O_block_ptr, acc.to(Out.type.element_ty), boundary_check=(0,))
 
 
@@ -312,7 +323,7 @@ def qflash_forward(
     o = torch.empty_like(value)
 
     Z, H, N = query.shape[0], query.shape[1], query.shape[2]
-    grid = lambda args: (triton.cdiv(N, args["BLOCK_M"]), Z * H, 1)
+    grid = lambda args: (triton.cdiv(N, args["BLOCK_M"]), Z, H)
 
     if attn_mask is None:
         def kernel():
